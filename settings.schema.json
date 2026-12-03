@@ -91,6 +91,13 @@
           "default": "3030"
         },
         {
+          "key": "comics_categories",
+          "kind": "text",
+          "label": "$t:settings.comics_categories.label",
+          "hint": "$t:settings.comics_categories.help",
+          "default": "7030"
+        },
+        {
           "key": "prefer_unabridged",
           "kind": "bool",
           "label": "$t:settings.prefer_unabridged.label",

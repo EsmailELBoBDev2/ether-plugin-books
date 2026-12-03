@@ -779,7 +779,7 @@
                 "direction": "desc",
                 "facet": "type",
                 "key": "manga",
-                "label": "Manga",
+                "label": "$t:shelf.manga",
                 "sort": "rating",
                 "value": "Manga"
               },
@@ -787,7 +787,7 @@
                 "direction": "desc",
                 "facet": "type",
                 "key": "manhwa",
-                "label": "Manhwa",
+                "label": "$t:shelf.manhwa",
                 "sort": "rating",
                 "value": "Manhwa"
               },
@@ -795,7 +795,7 @@
                 "direction": "desc",
                 "facet": "type",
                 "key": "comics",
-                "label": "Comics",
+                "label": "$t:shelf.comics",
                 "sort": "released",
                 "value": "Comic"
               }

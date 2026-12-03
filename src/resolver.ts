@@ -15,6 +15,7 @@ import {
 import { comicsQueries, comicsScore, isComicsItem } from "./comics.ts";
 import { fnv1aHex, rethrowIfHostFault } from "./text.ts";
 import type {
+  ComicsItem,
   KindItem,
   KindMatchRequest,
   KindMatchResponse,
@@ -42,11 +43,14 @@ function searchCategory(item: KindItem, kind: string, settings: PluginSettings):
 }
 
 function queriesFor(item: KindItem): string[] {
-  return isComicsItem(item) ? comicsQueries(item) : buildSearchQueries(item);
+  // A comics item travels as a KindItem; its hints are ComicsHints.
+  return isComicsItem(item) ? comicsQueries(item as unknown as ComicsItem) : buildSearchQueries(item);
 }
 
 function scoreFor(item: KindItem, cand: SourceCandidate, settings: PluginSettings) {
-  return isComicsItem(item) ? comicsScore(item, cand) : scoreCandidate(item, cand, settings);
+  return isComicsItem(item)
+    ? comicsScore(item as unknown as ComicsItem, cand)
+    : scoreCandidate(item, cand, settings);
 }
 
 function isUsenetOnlyCandidate(cand: SourceCandidate | undefined): boolean {
@@ -203,9 +207,15 @@ function inspectCandidateToPlayable(
         : "audio/mp4"
       : /\bpdf\b/i.test(cand.title || "")
         ? "application/pdf"
-        : /\bcbz\b/i.test(cand.title || "")
-          ? "application/vnd.comicbook+zip"
-          : "application/epub+zip";
+        : isComicsItem(item)
+          ? // Comic and manga releases are CBZ unless they say otherwise
+            // ("Kodansha.-.Series.02.2021.Hybrid.Comic.eBook" is a CBZ).
+            /\bepub\b/i.test(cand.title || "")
+            ? "application/epub+zip"
+            : "application/vnd.comicbook+zip"
+          : /\bcbz\b/i.test(cand.title || "")
+            ? "application/vnd.comicbook+zip"
+            : "application/epub+zip";
 
   const fallbackExt =
     meta.kind === "audiobooks"

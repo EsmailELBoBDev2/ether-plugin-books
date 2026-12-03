@@ -26,6 +26,14 @@ const BOOK_FORMATS: Array<{ ext: string; format: string; mime: string; rank: num
   { ext: ".pdf", format: "pdf", mime: "application/pdf", rank: 65 },
 ];
 
+// Comics and manga read best as CBZ; CBR (RAR) is not readable in Ether and
+// is not listed.
+const COMIC_FORMATS: Array<{ ext: string; format: string; mime: string; rank: number }> = [
+  { ext: ".cbz", format: "cbz", mime: "application/vnd.comicbook+zip", rank: 100 },
+  { ext: ".pdf", format: "pdf", mime: "application/pdf", rank: 70 },
+  { ext: ".epub", format: "epub", mime: "application/epub+zip", rank: 60 },
+];
+
 const AUDIO_FORMATS: Array<{ ext: string; format: string; mime: string; rank: number }> = [
   { ext: ".m4b", format: "m4b", mime: "audio/mp4", rank: 100 },
   { ext: ".m4a", format: "m4a", mime: "audio/mp4", rank: 80 },
@@ -666,10 +674,12 @@ export function selectReleaseFiles(
   const cleanFiles = files.filter((f) => f.path && !JUNK_PATH_RE.test(f.path));
 
   if (target.kind === "books") {
+    const comics = (item as { hints?: { kind?: string } })?.hints?.kind === "comics";
+    const formats = comics ? COMIC_FORMATS : BOOK_FORMATS;
     const matched: Array<{ file: ReleaseFile; rank: number; format: string; mime: string; affinity: number }> = [];
     for (const f of cleanFiles) {
       const ext = extOf(f.path);
-      const spec = BOOK_FORMATS.find((b) => b.ext === ext);
+      const spec = formats.find((b) => b.ext === ext);
       if (!spec) continue;
       if (f.size > 0 && f.size < 4096) continue; // skip tiny stub files
       matched.push({
@@ -704,7 +714,10 @@ export function selectReleaseFiles(
     if (hasArchive) {
       const joined = cleanFiles.map((f) => f.path).join(" ");
       const isPdf = /\bpdf\b/i.test(joined) && !/\bepub\b/i.test(joined);
-      const isCbz = /\b(cbz|cbr|comic)\b/i.test(joined) && !/\bepub\b/i.test(joined);
+      // An archive of a comic is a CBZ unless it names another format.
+      const isCbz = comics
+        ? !isPdf && !/\bepub\b/i.test(joined)
+        : /\b(cbz|cbr|comic)\b/i.test(joined) && !/\bepub\b/i.test(joined);
       return {
         mime: isPdf
           ? "application/pdf"

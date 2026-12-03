@@ -187,6 +187,44 @@ export interface KindItem {
   etag?: string;
 }
 
+// ---- Comics & Manga (comics.ts) ----
+
+export type ComicsType = "Manga" | "Manhwa" | "Manhua" | "Comic";
+
+export interface ComicsHints {
+  kind: "comics";
+  ctype: "manga" | "comic";
+  title?: string;
+  series: string;
+  aliases: string[];
+  volume?: number;
+  /** Known volume count of the series; 0 when unknown (an ongoing series). */
+  volumes?: number;
+  issue?: string;
+  /** For manga the first year; for a comic run the year it began. */
+  year?: number;
+  authors?: string[];
+}
+
+export interface ComicsItem {
+  id: string;
+  level: "series" | "volume";
+  parentId?: string;
+  playable?: boolean;
+  title: string;
+  index?: number;
+  summary?: string;
+  year?: number;
+  released?: number;
+  rating?: number;
+  childCount?: number;
+  leafCount?: number;
+  art?: KindArtRef[];
+  fields: Record<string, unknown>;
+  hints: ComicsHints;
+  etag?: string;
+}
+
 export interface KindPage {
   items: KindItem[];
   nextCursor?: string;

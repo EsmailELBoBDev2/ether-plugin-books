@@ -12,7 +12,7 @@ import {
 } from "./curated.ts";
 import { comicsChildren, comicsEnabled, comicsItemDetail, comicsSeriesItems } from "./comics.ts";
 import { matchKindCandidates, resolveKindItem, runPrepareJob } from "./resolver.ts";
-import { rethrowIfHostFault } from "./text.ts";
+import { base64Utf8, rethrowIfHostFault } from "./text.ts";
 import type {
   KindBrowseRequest,
   KindChangePage,
@@ -84,6 +84,12 @@ function parseBody<T>(req: PluginRequest): T {
   }
 }
 
+// Comics items share the wire shape of the books kinds' items with their own
+// levels ("series", "volume") and hints.
+function asKindItems(items: unknown[]): KindItem[] {
+  return items as KindItem[];
+}
+
 function paginateItems(
   items: KindItem[],
   cursorRaw?: string,
@@ -128,6 +134,9 @@ export function handle(req: PluginRequest): PluginResponse {
         plugin: "ether.books",
         version: PLUGIN_VERSION,
         kinds: ["books", "audiobooks", "comics"],
+        // Metron sign-in builds a Basic auth header without btoa, which the
+        // hosted runtime lacks; this proves the encoder runs here.
+        encoding: base64Utf8("metron:pässwörd") === "bWV0cm9uOnDDpHNzd8O2cmQ=" ? "ok" : "broken",
       });
     }
 
@@ -184,10 +193,10 @@ export function handle(req: PluginRequest): PluginResponse {
         if (body.parentId) {
           return jsonResp(
             200,
-            paginateItems(comicsChildren(String(body.parentId), settings), body.cursor, body.limit),
+            paginateItems(asKindItems(comicsChildren(String(body.parentId), settings)), body.cursor, body.limit),
           );
         }
-        return jsonResp(200, paginateItems(comicsSeriesItems(settings), body.cursor, body.limit));
+        return jsonResp(200, paginateItems(asKindItems(comicsSeriesItems(settings)), body.cursor, body.limit));
       }
       if (action === "item" && itemId) {
         const detail = comicsEnabled(settings) ? comicsItemDetail(itemId, settings) : null;
