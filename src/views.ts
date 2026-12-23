@@ -2,6 +2,7 @@
 // Every user-visible string in the ViewSpec uses a $t: key or {$: ...} data ref.
 
 import { clearMetadataCache, fetchText, loadSyncStats } from "./cache.ts";
+import { comicsConnectivityChecks, comicsStatusCounts } from "./comics.ts";
 import { testHardcoverConnection } from "./providers/hardcover.ts";
 import type { PluginSettings } from "./types.ts";
 
@@ -64,6 +65,35 @@ export function buildStatusView(settings: PluginSettings): {
         : "Add optional API token in plugin settings",
     },
   ];
+
+  const comics = comicsStatusCounts(settings);
+  sourceRows.push(
+    {
+      id: "anilist",
+      name: "AniList",
+      library: "Comics & Manga",
+      state: settings.enableManga ? "Enabled" : "Disabled",
+      notes: comics ? `${comics.manga} manga series synced` : "Manga, manhwa and manhua titles",
+    },
+    {
+      id: "mangaupdates",
+      name: "MangaUpdates",
+      library: "Comics & Manga",
+      state: settings.enableManga && settings.enableMangaUpdates ? "Enabled" : "Disabled",
+      notes: "Volume counts for ongoing manga",
+    },
+    {
+      id: "metron",
+      name: "Metron",
+      library: "Comics & Manga",
+      state: settings.metronUser && settings.metronPassword ? "Configured" : "Optional",
+      notes: !(settings.metronUser && settings.metronPassword)
+        ? "Add a free Metron sign-in in plugin settings"
+        : comics
+          ? `${comics.comicSeries} comic series, ${comics.issues} issues synced`
+          : "Followed series and new issues",
+    },
+  );
 
   return {
     title: "$t:view.status.title",
@@ -188,6 +218,8 @@ export function runCatalogConnectivityTest(settings: PluginSettings): {
     const hc = testHardcoverConnection(settings);
     checks.push({ source: "Hardcover", ok: hc.ok, note: hc.note });
   }
+
+  checks.push(...comicsConnectivityChecks(settings));
 
   const anyOk = checks.length === 0 || checks.some((c) => c.ok);
   return { ok: anyOk, checks };

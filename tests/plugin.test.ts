@@ -2595,3 +2595,63 @@ describe("bracketed series titles and broad category fallback", () => {
     assert.equal(searchCount, before, "no new indexer searches while the miss is remembered");
   });
 });
+
+describe("Comics & Manga on the status page", () => {
+  const body = (resp: { body?: unknown }) =>
+    (typeof resp.body === "string" ? JSON.parse(resp.body) : resp.body) as any;
+
+  it("tests AniList, MangaUpdates and the Metron sign-in", () => {
+    const auth: string[] = [];
+    installMockHost({
+      settings: { enable_manga: true, enable_mangaupdates: true, metron_username: "reader" },
+      secrets: { metron_password: "pässwörd" },
+      httpHandler: (req) => {
+        if (req.url.includes("metron.cloud")) {
+          auth.push(String(req.headers?.Authorization || ""));
+          return { status: 401, body: "{}" };
+        }
+        if (req.url.includes("graphql.anilist.co") || req.url.includes("mangaupdates")) {
+          return { status: 200, body: "{}" };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const result = body(handle({ method: "POST", path: "/ether/action/testConnections", body: "{}" }));
+    const bySource = Object.fromEntries(
+      (result.checks as Array<{ source: string; ok: boolean; note: string }>).map((c) => [c.source, c]),
+    );
+    assert.equal(bySource.AniList.ok, true);
+    assert.equal(bySource.MangaUpdates.ok, true);
+    assert.equal(bySource.Metron.ok, false);
+    assert.equal(bySource.Metron.note, "Sign-in rejected (HTTP 401)");
+    assert.deepEqual(auth, ["Basic " + base64Utf8("reader:pässwörd")]);
+  });
+
+  it("lists the comics sources with synced counts from the stored catalog", () => {
+    installMockHost({
+      settings: { enable_manga: true, enable_mangaupdates: false, manga_titles: 20 },
+      httpHandler: (req) =>
+        req.url.includes("graphql.anilist.co")
+          ? {
+              status: 200,
+              body: JSON.stringify({
+                data: {
+                  Page: {
+                    pageInfo: { hasNextPage: false },
+                    media: [
+                      { id: 1, title: { romaji: "One" }, volumes: 2, status: "FINISHED" },
+                      { id: 2, title: { romaji: "Two" }, volumes: 3, status: "FINISHED" },
+                    ],
+                  },
+                },
+              }),
+            }
+          : { status: 404, body: "" },
+    });
+    handle({ method: "POST", path: "/ether/v1/kinds/comics/browse", body: JSON.stringify({ limit: 50 }) });
+    const view = body(handle({ method: "GET", path: "/ether/view/status" }));
+    const lines = (view.data.sources as Array<{ id: string; summaryLine: string }>).map((s) => s.summaryLine);
+    assert.ok(lines.includes("AniList (Comics & Manga) - Enabled: 2 manga series synced"), lines.join("\n"));
+    assert.ok(lines.some((l) => l.startsWith("Metron (Comics & Manga) - Optional")));
+  });
+});

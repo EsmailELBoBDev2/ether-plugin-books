@@ -10,7 +10,7 @@
 //   Western comics: Metron (free account), the owner's followed series and
 //   the newest issues.
 
-import { cacheGet, cachePut, fetchJson, nowSec } from "./cache.ts";
+import { cacheGet, cachePut, fetchJson, fetchText, nowSec } from "./cache.ts";
 import {
   base64Utf8,
   clampSummary,
@@ -1021,4 +1021,77 @@ export function comicsScore(
   }
   const clamped = Math.max(0, Math.min(1, Math.round(score * 1e3) / 1e3));
   return { score: clamped, rejected: clamped < 0.45, reasons };
+}
+
+// ---- status page ----
+
+// comicsStatusCounts reads the stored catalog's index (no chunks): how many
+// manga series, comic series and comic issues the last build stored.
+export function comicsStatusCounts(
+  settings: PluginSettings,
+): { manga: number; comicSeries: number; issues: number } | null {
+  const idx = loadIndex(settings);
+  if (!idx) return null;
+  let manga = 0;
+  let comicSeries = 0;
+  let issues = 0;
+  for (const key of Object.keys(idx.p)) {
+    if (key.startsWith("al")) manga++;
+    else if (key.startsWith("mts")) comicSeries++;
+    else if (key.startsWith("mt")) issues++;
+  }
+  return { manga, comicSeries, issues };
+}
+
+// comicsConnectivityChecks makes one small request to each enabled comics
+// source; Metron's uses the owner's sign-in, so a wrong password shows here.
+export function comicsConnectivityChecks(
+  settings: PluginSettings,
+): Array<{ source: string; ok: boolean; note: string }> {
+  const checks: Array<{ source: string; ok: boolean; note: string }> = [];
+  const ok = (status: number) => status >= 200 && status < 300;
+  if (settings.enableManga) {
+    const r = fetchText(COMICS_ANILIST, {
+      provider: "anilist",
+      settings,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "{Media(id:1,type:MANGA){id}}" }),
+    });
+    checks.push({ source: "AniList", ok: Boolean(r && ok(r.status)), note: r ? `HTTP ${r.status}` : "Unreachable" });
+    if (settings.enableMangaUpdates) {
+      const mu = fetchText(`${COMICS_MU}/series/search`, {
+        provider: "mangaupdates",
+        settings,
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ search: "Berserk", perpage: 1 }),
+      });
+      checks.push({
+        source: "MangaUpdates",
+        ok: Boolean(mu && ok(mu.status)),
+        note: mu ? `HTTP ${mu.status}` : "Unreachable",
+      });
+    }
+  }
+  if (settings.metronUser && settings.metronPassword) {
+    const r = fetchText(`${COMICS_METRON}/publisher/?page=1`, {
+      provider: "metron",
+      settings,
+      headers: {
+        Authorization: "Basic " + base64Utf8(`${settings.metronUser}:${settings.metronPassword}`),
+        Accept: "application/json",
+      },
+    });
+    checks.push({
+      source: "Metron",
+      ok: Boolean(r && ok(r.status)),
+      note: !r
+        ? "Unreachable"
+        : r.status === 401 || r.status === 403
+          ? `Sign-in rejected (HTTP ${r.status})`
+          : `HTTP ${r.status}`,
+    });
+  }
+  return checks;
 }

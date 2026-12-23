@@ -11,3 +11,5 @@
 - New setting `comics_categories`. Changing MangaUpdates or the Metron password now rebuilds the catalog.
 - Matching: a series without a volume count accepts its bare name or volume 1 and rejects spin-offs; a comic run's `(year)` must match the run; decimal issues (`#1.5`) match; titles fold accents and apostrophes like the rest of the plugin.
 - A complete catalog is kept 8h (past the 6h refresh); one waiting on MangaUpdates counts 30 min. Shelf labels use `$t:` keys.
+- One catalog build looks up at most 12 MangaUpdates volume counts (45 s), so a sync never holds a runtime slot for minutes; later builds continue from the stored counts.
+- The status page lists AniList, MangaUpdates and Metron with synced counts, and Test connections checks each, including the Metron sign-in.
