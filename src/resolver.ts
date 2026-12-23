@@ -29,6 +29,32 @@ import type {
 
 const SOFT_RESOLVE_BUDGET_MS = 2100;
 const MAX_USENET_CHECKS = 3;
+// How long a prepare job that found nothing is remembered, so /resolve answers "no
+// sources" instead of handing off to /ether/job/prepare again in a loop.
+const PREPARE_MISS_TTL_SEC = 300;
+
+/**
+ * The parent Newznab category to fall back to when the configured categories return
+ * nothing. Indexers often file audiobooks under Audio (3000) or Audio/MP3 (3010) rather
+ * than Audio/Audiobook (3030), and ebooks under Books (7000) rather than its subcategories.
+ * Returns undefined when the configured list already includes the parent.
+ */
+export function broadSearchCategory(
+  kind: "books" | "audiobooks",
+  configured: string,
+): string | undefined {
+  const parent = kind === "audiobooks" ? "3000" : "7000";
+  const ids = configured.split(",").map((c) => c.trim()).filter(Boolean);
+  return ids.includes(parent) ? undefined : parent;
+}
+
+function searchIndexers(queries: string[], category: string): SourceCandidate[] {
+  const found: SourceCandidate[] = [];
+  for (const q of queries) {
+    found.push(...safeResolveSources({ kind: "indexer_search", query: q, category }));
+  }
+  return found;
+}
 
 interface UsenetCheckState {
   used: number;
@@ -303,6 +329,10 @@ export function resolveKindItem(
   const usenetState: UsenetCheckState = { used: 0, disabled: false };
   const cacheKey = preparedCacheKey(item, req.partIndex);
   const cached = loadPreparedSources<PlayableSource[]>(cacheKey);
+  if (Array.isArray(cached) && cached.length === 0) {
+    // A prepare job searched (including the broad category) and found nothing.
+    return { sources: [], ttlSec: 120 };
+  }
   if (cached && cached.length > 0) {
     let droppedAny = false;
     const alive: PlayableSource[] = [];
@@ -340,6 +370,8 @@ export function resolveKindItem(
   const meta = extractTargetMeta(item);
   const category = searchCategory(item, meta.kind, settings);
   const queries = queriesFor(item);
+  const broad = broadSearchCategory(meta.kind, category);
+  const prepare = { pending: true, retryInMs: 1000, job: "/ether/job/prepare", sources: [] };
 
   // 3. Search configured Ether indexers (stay tight within the 5s /resolve deadline)
   let allCandidates: SourceCandidate[] = [];
@@ -362,7 +394,7 @@ export function resolveKindItem(
   allCandidates = dedupeCandidates(allCandidates);
 
   if (allCandidates.length === 0) {
-    return { sources: [], ttlSec: 120 };
+    return broad ? prepare : { sources: [], ttlSec: 120 };
   }
 
   // 4. Debrid cache check on torrent infoHashes if within budget
@@ -393,7 +425,7 @@ export function resolveKindItem(
     .sort((a, b) => b.eval.score - a.eval.score);
 
   if (scored.length === 0) {
-    return { sources: [], ttlSec: 180 };
+    return broad ? prepare : { sources: [], ttlSec: 180 };
   }
 
   // 6. Verify Usenet article availability (#665) and inspect release_files on top
@@ -421,12 +453,7 @@ export function resolveKindItem(
           candidates: scored.slice(0, 10).map((s) => s.cand),
         };
         storePreparedSources(pendingJobKey(item, req.partIndex), jobInput, 600);
-        return {
-          pending: true,
-          retryInMs: 1000,
-          job: "/ether/job/prepare",
-          sources: [],
-        };
+        return prepare;
       }
       break;
     }
@@ -455,6 +482,7 @@ export function resolveKindItem(
     }
   }
 
+  if (sources.length === 0 && broad) return prepare;
   if (sources.length > 0) {
     storePreparedSources(cacheKey, sources, 1800);
   }
@@ -468,36 +496,42 @@ export function runPrepareJob(
   const item = body.item as KindItem | undefined;
   const partIndex = typeof body.partIndex === "number" ? body.partIndex : undefined;
 
-  let jobInput: PreparedJobInput | null = null;
-  if (item?.id) {
-    jobInput = loadPreparedSources<PreparedJobInput>(pendingJobKey(item, partIndex));
-  }
-  if (!jobInput && item?.id) {
-    // Run full indexer search + file inspection inside the generous job budget
-    const meta = extractTargetMeta(item);
-    const category = searchCategory(item, meta.kind, settings);
-    const found: SourceCandidate[] = [];
-    for (const q of queriesFor(item)) {
-      found.push(...safeResolveSources({ kind: "indexer_search", query: q, category }));
-    }
-    const deduped = dedupeCandidates(found);
-    const scored = deduped
+  if (!item?.id) return { ok: true, prepared: 0 };
+
+  const meta = extractTargetMeta(item);
+  const category = searchCategory(item, meta.kind, settings);
+  const queries = queriesFor(item);
+  const rank = (found: SourceCandidate[]) =>
+    dedupeCandidates(found)
       .map((cand) => ({ cand, eval: scoreFor(item, cand, settings) }))
       .filter((x) => !x.eval.rejected)
       .sort((a, b) => b.eval.score - a.eval.score)
       .slice(0, 8)
       .map((x) => x.cand);
-    jobInput = { item, partIndex, candidates: scored };
-  }
-
-  if (!jobInput || !jobInput.item?.id) {
-    return { ok: true, prepared: 0 };
-  }
-
   const usenetState: UsenetCheckState = { used: 0, disabled: false };
+  const pending = loadPreparedSources<PreparedJobInput>(pendingJobKey(item, partIndex));
+  const candidates = pending?.candidates ?? rank(searchIndexers(queries, category));
+  let sources = inspectPreparedCandidates(item, partIndex, candidates, usenetState);
+  const broad = broadSearchCategory(meta.kind, category);
+  if (sources.length === 0 && broad) {
+    sources = inspectPreparedCandidates(item, partIndex, rank(searchIndexers(queries, broad)), {
+      used: 0,
+      disabled: usenetState.disabled,
+    });
+  }
+  storePreparedSources(preparedCacheKey(item, partIndex), sources, sources.length > 0 ? 1800 : PREPARE_MISS_TTL_SEC);
+  return { ok: true, prepared: sources.length };
+}
+
+function inspectPreparedCandidates(
+  item: KindItem,
+  partIndex: number | undefined,
+  candidates: SourceCandidate[],
+  usenetState: UsenetCheckState,
+): PlayableSource[] {
   const sources: PlayableSource[] = [];
-  for (let i = 0; i < jobInput.candidates.length && sources.length < 5; i++) {
-    const cand = jobInput.candidates[i];
+  for (let i = 0; i < candidates.length && sources.length < 5; i++) {
+    const cand = candidates[i];
     if (isUsenetOnlyCandidate(cand) && !isUsenetCandidateAlive(cand, usenetState)) {
       continue;
     }
@@ -508,18 +542,10 @@ export function runPrepareJob(
       candidate: cand,
     });
     const files = rf.length > 0 && Array.isArray(rf[0].files) ? rf[0].files : undefined;
-    const playable = inspectCandidateToPlayable(
-      jobInput.item,
-      cand,
-      i,
-      jobInput.partIndex,
-      files,
-    );
+    const playable = inspectCandidateToPlayable(item, cand, i, partIndex, files ?? cand.files);
     if (playable) sources.push(playable);
   }
-
-  storePreparedSources(preparedCacheKey(jobInput.item, jobInput.partIndex), sources, 1800);
-  return { ok: true, prepared: sources.length };
+  return sources;
 }
 
 export function matchKindCandidates(

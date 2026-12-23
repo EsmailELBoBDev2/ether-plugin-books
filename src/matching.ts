@@ -201,7 +201,16 @@ export function extractTargetMeta(item: KindItem): {
   const kind: "books" | "audiobooks" =
     hints.kind === "audiobooks" || item.level === "audiobook" ? "audiobooks" : "books";
   const title = (hints.title || item.title || "").trim();
-  const mainTitle = title.split(/\s*[:|-]\s*/)[0]?.trim() || title;
+  // Catalogs append the series in brackets ("Sunrise on the Reaping (The Hunger Games)",
+  // "... [Book 2]"). Release names rarely carry it that way, and Usenet indexers need every
+  // query word to match, so the main title drops trailing bracketed groups.
+  let unbracketed = title;
+  for (;;) {
+    const next = unbracketed.replace(/\s*(?:\([^()]*\)|\[[^\[\]]*\])\s*$/, "").trim();
+    if (!next || next === unbracketed) break;
+    unbracketed = next;
+  }
+  const mainTitle = unbracketed.split(/\s*[:|-]\s*/)[0]?.trim() || unbracketed;
 
   const authors = Array.isArray(hints.authors) ? hints.authors.filter(Boolean) : [];
   if (authors.length === 0 && Array.isArray(item.fields?.authors)) {
