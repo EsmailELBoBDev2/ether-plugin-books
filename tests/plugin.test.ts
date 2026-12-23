@@ -34,6 +34,7 @@ import { broadSearchCategory } from "../src/resolver.ts";
 import type {
   EtherHttpRequest,
   EtherHttpResponse,
+  ComicsItem,
   KindItem,
   NormalizedEntry,
   SourceCandidate,
@@ -1692,6 +1693,17 @@ describe("1.0.6 audiobook duplicate collapse & canonicalWorkTitle (1.0.8 fixes)"
     preferUnabridged: true,
     preferCached: true,
     contactEmail: "",
+    enableManga: false,
+    mangaTitles: 0,
+    mangaOrder: "popular",
+    includeAdultManga: false,
+    enableMangaUpdates: false,
+    volumesPerSeries: 0,
+    metronUser: "",
+    metronPassword: "",
+    comicSeries: [] as string[],
+    comicNewWeeks: 0,
+    comicsCategories: "7030",
   };
 
   const mkAudio = (
@@ -2017,7 +2029,7 @@ describe("Comics & Manga: series cards with volumes inside, strict volume matchi
   it("lists one series card per title at the top level and its volumes inside", () => {
     const top = call("/ether/v1/kinds/comics/browse", { limit: 50 });
     assert.equal(top.status, 200);
-    const series = top.body.items as KindItem[];
+    const series = top.body.items as ComicsItem[];
     assert.deepEqual(
       series.map((s) => [s.id, s.level, s.title, s.childCount]),
       [
@@ -2028,7 +2040,7 @@ describe("Comics & Manga: series cards with volumes inside, strict volume matchi
     assert.ok(series.every((s) => !s.playable));
 
     const vols = call("/ether/v1/kinds/comics/browse", { parentId: "al53390", limit: 50 }).body
-      .items as KindItem[];
+      .items as ComicsItem[];
     assert.deepEqual(
       vols.map((v) => [v.id, v.level, v.parentId, v.title, v.playable]),
       [
@@ -2040,7 +2052,7 @@ describe("Comics & Manga: series cards with volumes inside, strict volume matchi
 
     // A title without a volume count is one book inside its series card.
     const one = call("/ether/v1/kinds/comics/browse", { parentId: "al1", limit: 50 }).body
-      .items as KindItem[];
+      .items as ComicsItem[];
     assert.deepEqual(one.map((v) => [v.id, v.title]), [["al1-v1", "Hitori"]]);
 
     assert.equal(call("/ether/v1/kinds/comics/items/al53390", {}).body.title, "Attack on Titan");
@@ -2052,7 +2064,7 @@ describe("Comics & Manga: series cards with volumes inside, strict volume matchi
 
   it("accepts only the wanted volume of the wanted series", () => {
     const vols = call("/ether/v1/kinds/comics/browse", { parentId: "al53390", limit: 50 }).body
-      .items as KindItem[];
+      .items as ComicsItem[];
     const v2 = vols[1];
     const cases: Array<[string, string]> = [
       ["Attack on Titan v02 (2012) (Digital) (danke-Empire).cbz", ""],
@@ -2097,7 +2109,7 @@ describe("Comics & Manga: series cards with volumes inside, strict volume matchi
       },
     });
     const vols = call("/ether/v1/kinds/comics/browse", { parentId: "al53390", limit: 50 }).body
-      .items as KindItem[];
+      .items as ComicsItem[];
     const m = call("/ether/v1/kinds/comics/match", {
       item: vols[1],
       candidates: [
@@ -2139,7 +2151,7 @@ describe("Comics & Manga: series cards with volumes inside, strict volume matchi
       },
     });
     const vols = call("/ether/v1/kinds/comics/browse", { parentId: "al53390", limit: 50 }).body
-      .items as KindItem[];
+      .items as ComicsItem[];
     call("/ether/v1/kinds/comics/resolve", { item: vols[1] });
     assert.ok(asked.length >= 2, `only searched ${JSON.stringify(asked)}`);
     assert.ok(asked.includes("Attack on Titan 2"), JSON.stringify(asked));
@@ -2164,7 +2176,7 @@ describe("Comics & Manga: series cards with volumes inside, strict volume matchi
       },
     });
     const vols = call("/ether/v1/kinds/comics/browse", { parentId: "al53390", limit: 50 }).body
-      .items as KindItem[];
+      .items as ComicsItem[];
     // A pick an older matcher made and cached: the spin-off series.
     storePreparedSources(
       `src:volume:${vols[1].id}`,
@@ -2315,6 +2327,55 @@ describe("Comics & Manga: review fixes", () => {
       return [...state.kv.keys()].filter((k) => k.endsWith(":idx"));
     };
     assert.notDeepEqual(keysFor({ enable_mangaupdates: true }), keysFor({ enable_mangaupdates: false }));
+    const withMetron = { enable_mangaupdates: false, metron_username: "reader" };
+    const noPassword = keysFor(withMetron);
+    const keysWithPassword = (() => {
+      const state = installMockHost({
+        settings: { enable_manga: true, manga_titles: 20, ...withMetron },
+        secrets: { metron_password: "pässwörd" },
+        httpHandler: (req) =>
+          req.url.includes("graphql.anilist.co")
+            ? {
+                status: 200,
+                body: JSON.stringify({ data: { Page: { pageInfo: { hasNextPage: false }, media: [manga(1, "One", 2)] } } }),
+              }
+            : { status: 404, body: "" },
+      });
+      call("/ether/v1/kinds/comics/browse", { limit: 50 });
+      return [...state.kv.keys()].filter((k) => k.endsWith(":idx"));
+    })();
+    assert.notDeepEqual(keysWithPassword, noPassword);
+  });
+
+  it("asks MangaUpdates for a bounded batch of volume counts per call", () => {
+    const ongoing = Array.from({ length: 40 }, (_, n) => manga(n + 1, `Ongoing ${n + 1}`, null));
+    let searches = 0;
+    const state = installMockHost({
+      settings: { enable_manga: true, enable_mangaupdates: true, manga_titles: 40 },
+      httpHandler: (req) => {
+        if (req.url.includes("graphql.anilist.co")) {
+          return {
+            status: 200,
+            body: JSON.stringify({ data: { Page: { pageInfo: { hasNextPage: false }, media: ongoing } } }),
+          };
+        }
+        if (req.url.endsWith("/series/search")) {
+          searches++;
+          const q = JSON.parse(String(req.body)).search as string;
+          return { status: 200, body: JSON.stringify({ results: [{ record: { series_id: searches, title: q } }] }) };
+        }
+        if (req.url.includes("mangaupdates")) return { status: 200, body: JSON.stringify({ status: "4 Volumes (Ongoing)" }) };
+        return { status: 404, body: "" };
+      },
+    });
+    call("/ether/v1/kinds/comics/browse", { limit: 50 });
+    const counted = () => [...state.kv.keys()].filter((k) => k.includes("comics:muvol:")).length;
+    assert.ok(counted() > 0 && counted() <= 12, `one call looked up ${counted()} series`);
+    // The next build continues where the last stopped.
+    for (const k of [...state.kv.keys()]) if (k.includes("comics:cat:")) state.kv.delete(k);
+    const first = counted();
+    call("/ether/v1/kinds/comics/browse", { limit: 50 });
+    assert.ok(counted() > first && counted() <= first + 12);
   });
 
   it("matches the first book of a series without a volume count, never a spin-off", () => {

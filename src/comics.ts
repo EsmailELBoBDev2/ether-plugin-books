@@ -25,10 +25,11 @@ import type { ComicsItem, ComicsType, PluginSettings } from "./types.ts";
 const COMICS_ANILIST = "https://graphql.anilist.co";
 const COMICS_MU = "https://api.mangaupdates.com/v1";
 const COMICS_METRON = "https://metron.cloud/api";
-// Sync calls run on the owner-granted deadline (hours by default); MangaUpdates
-// answers a search in several seconds, so one sync does many lookups, once.
-const COMICS_MU_LOOKUPS_PER_CALL = 60;
-const COMICS_MU_DEADLINE_MS = 6 * 60e3;
+// MangaUpdates answers a search in a few seconds. One call does a bounded
+// batch of lookups so it never holds a runtime slot for minutes; the catalog
+// stays "pending" (short TTL) and the next build continues from the stored counts.
+const COMICS_MU_LOOKUPS_PER_CALL = 12;
+const COMICS_MU_DEADLINE_MS = 45e3;
 const COMICS_METRON_CALLS_PER_CALL = 40;
 // The catalog is stored in chunks: one KV value holds at most 256 KiB, and a
 // thousand manga with their summaries is several times that.
@@ -83,6 +84,59 @@ interface CatalogIndex {
   p: Record<string, string>;
 }
 
+// ---- raw API rows (only the fields read here) ----
+
+interface AniListMedia {
+  id?: number;
+  title?: { romaji?: string | null; english?: string | null };
+  synonyms?: unknown[];
+  countryOfOrigin?: string;
+  status?: string;
+  volumes?: number | null;
+  startDate?: { year?: number | null };
+  genres?: unknown[];
+  coverImage?: { extraLarge?: string; large?: string };
+  description?: string | null;
+  averageScore?: number | null;
+  isAdult?: boolean;
+  staff?: { edges?: Array<{ role?: string; node?: { name?: { full?: string } } }> };
+}
+
+interface AniListPageDoc {
+  data?: { Page?: { pageInfo?: { hasNextPage?: boolean }; media?: AniListMedia[] } };
+}
+
+interface MuSearchDoc {
+  results?: Array<{ record?: { series_id?: number; title?: string } }>;
+}
+
+interface MuSeriesDoc {
+  status?: string;
+}
+
+interface MetronSeriesRow {
+  id?: number;
+  series?: string;
+  display_name?: string;
+  name?: string;
+  year_began?: number;
+}
+
+interface MetronIssueRow {
+  id?: number;
+  number?: string;
+  name?: string[];
+  store_date?: string;
+  cover_date?: string;
+  image?: string;
+  series?: { id?: number; name?: string; volume?: number; year_began?: number };
+}
+
+interface MetronPage<T> {
+  results?: T[];
+  next?: string | null;
+}
+
 interface MetronSeriesRef {
   id?: number;
   name?: string;
@@ -135,8 +189,8 @@ function comicsAniList(
   settings: PluginSettings,
   cacheKey: string,
   ttl: number,
-): any {
-  return fetchJson<any>(COMICS_ANILIST, {
+): AniListPageDoc | null {
+  return fetchJson<AniListPageDoc>(COMICS_ANILIST, {
     provider: "anilist",
     settings,
     method: "POST",
@@ -154,7 +208,7 @@ function comicsTypeOf(country: unknown): ComicsType {
   return country === "KR" ? "Manhwa" : country === "CN" || country === "TW" ? "Manhua" : "Manga";
 }
 
-function comicsMangaSeries(m: any): MangaSeries | null {
+function comicsMangaSeries(m: AniListMedia): MangaSeries | null {
   const title = String(m?.title?.romaji || m?.title?.english || "").trim();
   if (!m?.id || !title) return null;
   const english = String(m?.title?.english || "").trim();
@@ -246,7 +300,7 @@ function comicsMuVolumes(series: MangaSeries, settings: PluginSettings): number 
   if (cached !== null) return cached;
   let vols = 0;
   for (const q of [series.t, ...series.aliases].slice(0, 2)) {
-    const found = fetchJson<any>(`${COMICS_MU}/series/search`, {
+    const found = fetchJson<MuSearchDoc>(`${COMICS_MU}/series/search`, {
       provider: "mangaupdates",
       settings,
       method: "POST",
@@ -256,10 +310,10 @@ function comicsMuVolumes(series: MangaSeries, settings: PluginSettings): number 
     const results = Array.isArray(found?.results) ? found.results : [];
     const want = comicsWords(q);
     const hitRec = results
-      .map((r: any) => r?.record)
-      .find((r: any) => r && comicsWords(r.title) === want);
+      .map((r) => r?.record)
+      .find((r) => r && comicsWords(r.title) === want);
     if (!hitRec?.series_id) continue;
-    const detail = fetchJson<any>(`${COMICS_MU}/series/${hitRec.series_id}`, {
+    const detail = fetchJson<MuSeriesDoc>(`${COMICS_MU}/series/${hitRec.series_id}`, {
       provider: "mangaupdates",
       settings,
     });
@@ -271,10 +325,10 @@ function comicsMuVolumes(series: MangaSeries, settings: PluginSettings): number 
   return vols;
 }
 
-function comicsMetron(path: string, settings: PluginSettings): any {
+function comicsMetron<T>(path: string, settings: PluginSettings): MetronPage<T> | null {
   if (!settings.metronUser || !settings.metronPassword) return null;
   const auth = "Basic " + base64Utf8(`${settings.metronUser}:${settings.metronPassword}`);
-  return fetchJson<any>(`${COMICS_METRON}${path}`, {
+  return fetchJson<MetronPage<T>>(`${COMICS_METRON}${path}`, {
     provider: "metron",
     settings,
     headers: { Authorization: auth, Accept: "application/json" },
@@ -286,7 +340,7 @@ export function comicsMetronAuthHeader(user: string, password: string): string {
   return "Basic " + base64Utf8(`${user}:${password}`);
 }
 
-function comicsIssueRow(r: any): ComicIssue | null {
+function comicsIssueRow(r: MetronIssueRow): ComicIssue | null {
   if (!r?.id) return null;
   return {
     id: Number(r.id),
@@ -319,8 +373,8 @@ function comicsMetronList(settings: PluginSettings, cacheOnly: boolean): ComicIs
     if (series === null) {
       if (calls >= budget) continue;
       calls++;
-      const doc = comicsMetron(`/series/?name=${encodeURIComponent(name)}`, settings);
-      const rows: any[] = Array.isArray(doc?.results) ? doc.results : [];
+      const doc = comicsMetron<MetronSeriesRow>(`/series/?name=${encodeURIComponent(name)}`, settings);
+      const rows: MetronSeriesRow[] = Array.isArray(doc?.results) ? doc.results : [];
       const exact = rows.filter(
         (r) =>
           comicsWords(
@@ -354,7 +408,7 @@ function comicsMetronList(settings: PluginSettings, cacheOnly: boolean): ComicIs
       let path = `/issue/?series_id=${series.id}`;
       for (let pg = 0; path && pg < 6 && calls <= budget; pg++) {
         if (pg > 0) calls++;
-        const doc = comicsMetron(path, settings);
+        const doc = comicsMetron<MetronIssueRow>(path, settings);
         for (const row of Array.isArray(doc?.results) ? doc.results : []) {
           const issue = comicsIssueRow(row);
           if (issue) issues.push(issue);
@@ -383,7 +437,7 @@ function comicsMetronList(settings: PluginSettings, cacheOnly: boolean): ComicIs
     let fresh = cacheGet<ComicIssue[]>(nKey);
     if (fresh === null && calls < budget) {
       calls++;
-      const doc = comicsMetron(`/issue/?store_date_range_after=${after}`, settings);
+      const doc = comicsMetron<MetronIssueRow>(`/issue/?store_date_range_after=${after}`, settings);
       fresh = [];
       for (const row of Array.isArray(doc?.results) ? doc.results : []) {
         const issue = comicsIssueRow(row);
