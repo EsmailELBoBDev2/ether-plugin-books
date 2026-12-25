@@ -685,7 +685,7 @@
               "year",
               "rating"
             ],
-            "liveSearch": false,
+            "liveSearch": true,
             "search": true,
             "searchFields": ["authors", "series", "genres"],
             "sorts": ["title", "added", "released", "year", "rating", "index"]

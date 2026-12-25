@@ -27,7 +27,7 @@ import {
 } from "../src/hygiene.ts";
 import { entryToKindItem, mergeEntries, reconcileStoredCatalog } from "../src/curated.ts";
 import { handle } from "../src/plugin.ts";
-import { comicsMatch, comicsMetronAuthHeader, comicsScore, comicsWords } from "../src/comics.ts";
+import { comicsMatch, comicsMetronAuthHeader, comicsScore, comicsWords, parseComicsQuery } from "../src/comics.ts";
 import { base64Utf8 } from "../src/text.ts";
 import { storePreparedSources } from "../src/cache.ts";
 import { broadSearchCategory } from "../src/resolver.ts";
@@ -2653,5 +2653,60 @@ describe("Comics & Manga on the status page", () => {
     const lines = (view.data.sources as Array<{ id: string; summaryLine: string }>).map((s) => s.summaryLine);
     assert.ok(lines.includes("AniList (Comics & Manga) - Enabled: 2 manga series synced"), lines.join("\n"));
     assert.ok(lines.some((l) => l.startsWith("Metron (Comics & Manga) - Optional")));
+  });
+});
+
+describe("Comics & Manga live search", () => {
+  const media = (id: number, romaji: string, volumes: number | null) => ({
+    id,
+    title: { romaji },
+    volumes,
+    status: volumes ? "FINISHED" : "RELEASING",
+  });
+  const search = (query: string) =>
+    (handle({ method: "POST", path: "/ether/v1/kinds/comics/search", body: JSON.stringify({ query }) }).body as {
+      items: KindItem[];
+    }).items;
+
+  it("recognises AniList and MyAnimeList ids and links", () => {
+    assert.deepEqual(parseComicsQuery("https://anilist.co/manga/30002/Berserk/"), { field: "id", id: 30002, text: "" });
+    assert.deepEqual(parseComicsQuery("anilist:30002"), { field: "id", id: 30002, text: "" });
+    assert.deepEqual(parseComicsQuery("al30002-v3"), { field: "id", id: 30002, text: "" });
+    assert.deepEqual(parseComicsQuery("https://myanimelist.net/manga/2/Berserk"), { field: "idMal", id: 2, text: "" });
+    assert.deepEqual(parseComicsQuery("mal:2"), { field: "idMal", id: 2, text: "" });
+    assert.deepEqual(parseComicsQuery("https://www.mangaupdates.com/series/njeqwry/berserk"), { text: "berserk" });
+    assert.deepEqual(parseComicsQuery("https://anilist.co/anime/1/x"), { text: "" });
+    assert.deepEqual(parseComicsQuery("20th Century Boys"), { text: "20th Century Boys" });
+  });
+
+  it("answers an id with that series and its volumes, and opens it afterwards", () => {
+    const sent: any[] = [];
+    installMockHost({
+      settings: { enable_manga: true, enable_mangaupdates: false },
+      httpHandler: (req) => {
+        const body = JSON.parse(req.body || "{}");
+        sent.push(body);
+        const hit = body.variables?.id === 30002;
+        return { status: 200, body: JSON.stringify({ data: { Page: { media: hit ? [media(30002, "Berserk", 3)] : [] } } }) };
+      },
+    });
+    assert.deepEqual(search("anilist:30002").map((i) => i.id), ["al30002", "al30002-v1", "al30002-v2", "al30002-v3"]);
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].query.includes("isAdult:false"));
+    const detail = handle({ method: "GET", path: "/ether/v1/kinds/comics/items/al30002-v2" });
+    assert.equal(detail.status, 200);
+    assert.equal((detail.body as KindItem).parentId, "al30002");
+    assert.deepEqual(search("anilist:5"), []);
+  });
+
+  it("lists every series before the volumes, and nothing when manga is off", () => {
+    const httpHandler = () => ({
+      status: 200,
+      body: JSON.stringify({ data: { Page: { media: [media(1, "One", 2), media(2, "Two", null)] } } }),
+    });
+    installMockHost({ settings: { enable_manga: true, enable_mangaupdates: false }, httpHandler });
+    assert.deepEqual(search("some name").map((i) => i.id), ["al1", "al2", "al1-v1", "al1-v2", "al2-v1"]);
+    installMockHost({ settings: { enable_manga: false }, httpHandler });
+    assert.deepEqual(search("some name"), []);
   });
 });
