@@ -574,3 +574,65 @@ export function fetchAudibleByAsin(
   if (!data?.product) return null;
   return mapAudibleProduct(data.product);
 }
+
+interface AudibleSeriesProduct extends AudibleProduct {
+  relationships?: Array<{
+    asin?: string;
+    relationship_to_product?: string;
+    relationship_type?: string;
+    sequence?: string;
+    sort?: string;
+  }>;
+}
+
+// The audiobooks of one Audible series (audible.com/series/<name>/<ASIN>, or a
+// /pd/ link to the series ASIN), in series order. Two requests: the series
+// product with its child ASINs, then those children in one batch.
+export function fetchAudibleSeries(
+  seriesAsin: string,
+  settings: PluginSettings,
+  limit = 30,
+): { name?: string; entries: NormalizedEntry[] } | null {
+  if (!settings.enableAudibleMetadata) return null;
+  const asin = normalizeAsin(seriesAsin);
+  if (!asin) return null;
+  const head = fetchJson<{ product?: AudibleSeriesProduct }>(
+    `${AUDIBLE_API}/${asin}?${encodeQuery({ response_groups: "relationships,product_desc,product_attrs" })}`,
+    {
+      provider: "audible",
+      settings,
+      cacheKey: `aud:series:${asin}`,
+      cacheTtlSec: 24 * 3600,
+    },
+  );
+  const product = head?.product;
+  if (!product || (product.content_delivery_type || "").toLowerCase() !== "bookseries") return null;
+  const name = cleanSeriesTitle(product.title) || product.title?.trim() || undefined;
+  const children = (product.relationships || [])
+    .filter((r) => r.relationship_to_product === "child" && r.relationship_type === "series")
+    .map((r) => ({ asin: normalizeAsin(r.asin), sequence: r.sequence, sort: Number(r.sort) || 9999 }))
+    .filter((r): r is { asin: string; sequence: string | undefined; sort: number } => Boolean(r.asin))
+    .sort((a, b) => a.sort - b.sort)
+    .slice(0, limit);
+  if (children.length === 0) return { name, entries: [] };
+  const bySeq = new Map(children.map((c) => [c.asin, c]));
+  const entries = queryAudible(
+    { asins: children.map((c) => c.asin).join(",") },
+    settings,
+    `aud:series-items:${asin}:${limit}:${settings.language}`,
+    { skipPreorders: true },
+  );
+  for (const e of entries) {
+    const rel = bySeq.get(normalizeAsin(e.sourceId.replace(/^aud-/, "")) || "");
+    if (!rel) continue;
+    if (name) e.series = name;
+    const pos = parseSeriesPosition(rel.sequence);
+    if (pos.index) {
+      e.seriesIndex = pos.index;
+      e.seriesNumber = pos.display;
+    }
+  }
+  const order = (e: NormalizedEntry) => bySeq.get(normalizeAsin(e.sourceId.replace(/^aud-/, "")) || "")?.sort ?? 9999;
+  entries.sort((a, b) => order(a) - order(b));
+  return { name, entries };
+}

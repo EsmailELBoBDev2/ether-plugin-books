@@ -377,6 +377,122 @@ export function searchHardcover(
   return out;
 }
 
+// Exact lookup of one Hardcover book by numeric id, page slug or edition ISBN.
+// Values are validated before they reach the GraphQL where clause.
+export function fetchHardcoverBook(
+  kind: "books" | "audiobooks",
+  by: { id?: string; slug?: string; isbn?: string },
+  settings: PluginSettings,
+): NormalizedEntry | null {
+  if (!settings.hardcoverToken) return null;
+  let where = "";
+  let key = "";
+  if (by.id && /^\d{1,12}$/.test(by.id)) {
+    where = `{ id: { _eq: ${by.id} } }`;
+    key = `id:${by.id}`;
+  } else if (by.slug && /^[a-z0-9][a-z0-9-]{0,200}$/.test(by.slug)) {
+    where = `{ slug: { _eq: "${by.slug}" } }`;
+    key = `slug:${by.slug}`;
+  } else if (by.isbn && /^(?:\d{9}[\dX]|\d{13})$/.test(by.isbn)) {
+    const col = by.isbn.length === 13 ? "isbn_13" : "isbn_10";
+    where = `{ editions: { ${col}: { _eq: "${by.isbn}" } } }`;
+    key = `isbn:${by.isbn}`;
+  }
+  if (!where) return null;
+  const nodes = queryHardcoverBooksWithFallback(
+    where,
+    `{ users_count: desc_nulls_last }`,
+    1,
+    settings,
+    `hc:one:${key}`,
+  );
+  const node = nodes[0];
+  return node ? mapHardcoverBook(node, kind) : null;
+}
+
+// The books of one Hardcover author (hardcover.app/authors/<slug>), most-read
+// first. One query; the slug is passed as a GraphQL variable.
+export function fetchHardcoverAuthorBooks(
+  kind: "books" | "audiobooks",
+  slug: string,
+  settings: PluginSettings,
+  limit = 24,
+): NormalizedEntry[] {
+  if (!settings.hardcoverToken || !/^[a-z0-9][a-z0-9-]{0,200}$/.test(slug)) return [];
+  const audioFilter = kind === "audiobooks" ? ", audio_seconds: { _gt: 600 }" : "";
+  const gql = `
+    query AuthorBooks($slug: String!, $limit: Int!) {
+      books(
+        where: { contributions: { author: { slug: { _eq: $slug } } }${audioFilter} }
+        order_by: { users_count: desc_nulls_last }
+        limit: $limit
+      ) {
+        ${BOOK_FIELDS_SAFE}
+      }
+    }
+  `;
+  const data = runHardcoverQuery<{ books?: HardcoverBookNode[] }>(
+    gql,
+    { slug, limit },
+    settings,
+    `hc:author:${kind}:${slug}:${limit}`,
+    6 * 3600,
+  );
+  const out: NormalizedEntry[] = [];
+  for (const node of data?.books || []) {
+    const mapped = mapHardcoverBook(node, kind);
+    if (mapped) out.push(mapped);
+  }
+  return out;
+}
+
+// The books of one Hardcover series (hardcover.app/series/<slug>) in series
+// order, each carrying that series and its position.
+export function fetchHardcoverSeriesBooks(
+  kind: "books" | "audiobooks",
+  slug: string,
+  settings: PluginSettings,
+  limit = 30,
+): { name?: string; entries: NormalizedEntry[] } {
+  if (!settings.hardcoverToken || !/^[a-z0-9][a-z0-9-]{0,200}$/.test(slug)) return { entries: [] };
+  const gql = `
+    query SeriesBooks($slug: String!, $limit: Int!) {
+      series(where: { slug: { _eq: $slug } }, limit: 1) {
+        name
+        book_series(order_by: { position: asc_nulls_last }, limit: $limit) {
+          position
+          book {
+            ${BOOK_FIELDS_SAFE}
+            audio_seconds
+          }
+        }
+      }
+    }
+  `;
+  const data = runHardcoverQuery<{
+    series?: Array<{
+      name?: string;
+      book_series?: Array<{ position?: number | string | null; book?: HardcoverBookNode | null }>;
+    }>;
+  }>(gql, { slug, limit }, settings, `hc:series:${slug}:${limit}`, 6 * 3600);
+  const series = data?.series?.[0];
+  const name = series?.name?.trim() || undefined;
+  const out: NormalizedEntry[] = [];
+  const seen = new Set<string>();
+  for (const link of series?.book_series || []) {
+    if (!link.book) continue;
+    const mapped = mapHardcoverBook(
+      { ...link.book, book_series: [{ position: link.position, series: { name } }] },
+      kind,
+    );
+    if (!mapped || seen.has(mapped.sourceId)) continue;
+    if (kind === "audiobooks" && !(mapped.durationSec && mapped.durationSec > 0)) continue;
+    seen.add(mapped.sourceId);
+    out.push(mapped);
+  }
+  return { name, entries: out };
+}
+
 export function testHardcoverConnection(settings: PluginSettings): { ok: boolean; note: string } {
   if (!settings.hardcoverToken) {
     return { ok: false, note: "Optional token not configured" };

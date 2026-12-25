@@ -1,6 +1,6 @@
 {
   "id": "ether.books",
-  "version": "1.1.0",
+  "version": "1.2.5",
   "name": "Books and audiobooks",
   "description": "Adds Books, Audiobooks and Comics & Manga libraries powered by Open Library, Hardcover, Audible catalog metadata, Standard Ebooks, LibriVox, AniList, MangaUpdates and Metron, with free public-domain reading and listening plus release matching through configured sources.",
   "ether": {
@@ -685,7 +685,7 @@
               "year",
               "rating"
             ],
-            "liveSearch": false,
+            "liveSearch": true,
             "search": true,
             "searchFields": ["authors", "series", "genres"],
             "sorts": ["title", "added", "released", "year", "rating", "index"]

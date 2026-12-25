@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.5
+
+- Search finds one exact book or audiobook from an ISBN, a catalogue id or a page link, and an author, narrator or series by name, id or link.
+- Comics & Manga search now asks AniList too: by name, by an AniList or MyAnimeList manga id (`anilist:30002`, `mal:2`) or link, and by a MangaUpdates link. A series found this way opens with its volumes.
+
 ## 1.1.0
 
 - New **Comics & Manga** library: one card per series with its volumes or issues inside. Manga, manhwa and manhua come from AniList (volume counts for ongoing series from MangaUpdates); western comics from Metron with a free account. Volumes are found through Ether's indexers in the comics category (7030) and read as CBZ, PDF or EPUB.

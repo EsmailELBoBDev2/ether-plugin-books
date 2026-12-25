@@ -795,7 +795,8 @@ function comicsSeriesRows(
   }
   if (ref.startsWith("al")) {
     const id = Number(ref.slice(2));
-    return { manga: (manga || []).find((s) => s.id === id) };
+    // A series found by search is not in the synced list: read it by id.
+    return { manga: (manga || []).find((s) => s.id === id) || comicsMangaById("id", id, settings) };
   }
   if (ref.startsWith("mts")) {
     return { issues: (comics || []).filter((i) => comicsIssueSeriesId(i) === ref) };
@@ -842,6 +843,92 @@ export function comicsItemDetail(id: string, settings: PluginSettings): ComicsIt
   if (rows.issues?.length)
     return comicsIssueSeriesItems(rows.issues).find((x) => x.id === id) || null;
   return null;
+}
+
+// ---- live search: names, ids and page links ----
+
+const COMICS_SEARCH_MAX = 400;
+
+// comicsMangaMedia runs one AniList manga query (light novels excluded).
+function comicsMangaMedia(
+  args: string,
+  params: string,
+  variables: Record<string, unknown>,
+  settings: PluginSettings,
+  cacheKey: string,
+): MangaSeries[] {
+  const adultArg = settings.includeAdultManga ? "" : ",isAdult:false";
+  const doc = comicsAniList(
+    `query(${params}){Page(page:1,perPage:10){media(type:MANGA${adultArg},format_in:[MANGA,ONE_SHOT],${args}){${COMICS_MANGA_FIELDS}}}}`,
+    variables,
+    settings,
+    `comics:q:${settings.includeAdultManga ? 1 : 0}:${cacheKey}`,
+    12 * 3600,
+  );
+  const media = Array.isArray(doc?.data?.Page?.media) ? doc.data.Page.media : [];
+  return media.map(comicsMangaSeries).filter((s): s is MangaSeries => s !== null);
+}
+
+function comicsMangaById(
+  field: "id" | "idMal",
+  id: number,
+  settings: PluginSettings,
+): MangaSeries | undefined {
+  if (!settings.enableManga || !Number.isInteger(id) || id <= 0 || id > 0x7fffffff) return undefined;
+  const s = comicsMangaMedia(`${field}:$id`, "$id:Int", { id }, settings, `${field}:${id}`)[0];
+  if (s && !s.vols) s.vols = comicsCachedMuVolumes(s.id) || 0;
+  return s;
+}
+
+// parseComicsQuery recognises an AniList or MyAnimeList manga id or link and
+// this library's own ids. Other page links search the words of their name.
+export function parseComicsQuery(raw: string): { field?: "id" | "idMal"; id?: number; text: string } {
+  const q = String(raw || "").trim();
+  let m = /^(?:https?:\/\/)?(?:www\.)?anilist\.co\/manga\/(\d+)(?:[\/?#]|$)/i.exec(q);
+  m = m || /^anilist\s*:\s*(\d+)$/i.exec(q) || /^al(\d+)(?:-v\d+)?$/i.exec(q);
+  if (m) return { field: "id", id: Number(m[1]), text: "" };
+  m = /^(?:https?:\/\/)?(?:www\.)?myanimelist\.net\/manga\/(\d+)(?:[\/?#]|$)/i.exec(q);
+  m = m || /^mal\s*:\s*(\d+)$/i.exec(q);
+  if (m) return { field: "idMal", id: Number(m[1]), text: "" };
+  m = /^(?:https?:\/\/)?(?:[a-z0-9-]+\.)+[a-z]{2,}\/([^?#\s]*)/i.exec(q);
+  if (m) {
+    const parts = m[1].split("/").filter(Boolean);
+    const last = parts.length > 1 ? parts[parts.length - 1] : "";
+    return { text: /[a-z]{2}/i.test(last) ? last.replace(/[-_+]+/g, " ").trim() : "" };
+  }
+  return { text: q };
+}
+
+// comicsSearch finds manga by name, id or link. The series come first, then
+// the volumes inside them, so a found series opens with its volumes.
+export function comicsSearch(query: string, settings: PluginSettings): ComicsItem[] {
+  if (!settings.enableManga) return [];
+  const ref = parseComicsQuery(query);
+  let found: MangaSeries[] = [];
+  if (ref.field && ref.id) {
+    const s = comicsMangaById(ref.field, ref.id, settings);
+    if (s && !s.vols && settings.enableMangaUpdates) s.vols = comicsMuVolumes(s, settings);
+    if (s) found = [s];
+  } else if (ref.text.length >= 2 && ref.text.length <= 200) {
+    found = comicsMangaMedia(
+      "search:$q,sort:SEARCH_MATCH",
+      "$q:String",
+      { q: ref.text },
+      settings,
+      `s:${fnv1aHex(ref.text.toLowerCase())}`,
+    );
+    for (const s of found) if (!s.vols) s.vols = comicsCachedMuVolumes(s.id) || 0;
+  }
+  const series: ComicsItem[] = [];
+  const volumes: ComicsItem[] = [];
+  for (const s of found) {
+    const inside = comicsMangaItems(s, settings);
+    // Never list a series whose volumes would not fit; the first always goes.
+    if (series.length > 0 && series.length + 1 + volumes.length + inside.length > COMICS_SEARCH_MAX) continue;
+    series.push(comicsMangaSeriesItem(s, settings));
+    volumes.push(...inside);
+  }
+  return [...series, ...volumes].slice(0, COMICS_SEARCH_MAX);
 }
 
 // ---- release matching ----

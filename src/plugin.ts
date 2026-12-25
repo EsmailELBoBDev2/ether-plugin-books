@@ -10,7 +10,7 @@ import {
   reconcileStoredCatalog,
   resetCatalogCachesForUpgrade,
 } from "./curated.ts";
-import { comicsChildren, comicsEnabled, comicsItemDetail, comicsSeriesItems } from "./comics.ts";
+import { comicsChildren, comicsEnabled, comicsItemDetail, comicsSearch, comicsSeriesItems } from "./comics.ts";
 import { matchKindCandidates, resolveKindItem, runPrepareJob } from "./resolver.ts";
 import { base64Utf8, rethrowIfHostFault } from "./text.ts";
 import type {
@@ -42,7 +42,7 @@ function errorResp(status: number, code: string, message: string): PluginRespons
   return jsonResp(status, { error: { code, message } });
 }
 
-const PLUGIN_VERSION = "1.1.0";
+const PLUGIN_VERSION = "1.2.5";
 const CHANGES_REV = "v6";
 
 function mergeCatalogUpserts(
@@ -197,6 +197,10 @@ export function handle(req: PluginRequest): PluginResponse {
           );
         }
         return jsonResp(200, paginateItems(asKindItems(comicsSeriesItems(settings)), body.cursor, body.limit));
+      }
+      if (action === "search") {
+        const body = parseBody<KindBrowseRequest>(req);
+        return jsonResp(200, { items: asKindItems(comicsSearch(String(body.query || ""), settings)) });
       }
       if (action === "item" && itemId) {
         const detail = comicsEnabled(settings) ? comicsItemDetail(itemId, settings) : null;

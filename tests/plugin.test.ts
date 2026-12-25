@@ -27,10 +27,16 @@ import {
 } from "../src/hygiene.ts";
 import { entryToKindItem, mergeEntries, reconcileStoredCatalog } from "../src/curated.ts";
 import { handle } from "../src/plugin.ts";
-import { comicsMatch, comicsMetronAuthHeader, comicsScore, comicsWords } from "../src/comics.ts";
+import { comicsMatch, comicsMetronAuthHeader, comicsScore, comicsWords, parseComicsQuery } from "../src/comics.ts";
 import { base64Utf8 } from "../src/text.ts";
 import { storePreparedSources } from "../src/cache.ts";
 import { broadSearchCategory } from "../src/resolver.ts";
+import { isValidIsbn, normalizeLccn, parseBookQuery } from "../src/lookup.ts";
+import {
+  parseGutenbergAuthorPage,
+  parseStandardEbookPage,
+  parseStandardEbooksAuthorPage,
+} from "../src/providers/standardebooks.ts";
 import type {
   EtherHttpRequest,
   EtherHttpResponse,
@@ -2596,6 +2602,669 @@ describe("bracketed series titles and broad category fallback", () => {
   });
 });
 
+describe("exact lookups by ISBN, upstream id and page link", () => {
+  const refOf = (q: string) => parseBookQuery(q)?.ref;
+
+  it("recognises ISBN-10 and ISBN-13 with or without hyphens and checks the check digit", () => {
+    assert.equal(isValidIsbn("0140328726"), true);
+    assert.equal(isValidIsbn("9780140328721"), true);
+    assert.equal(isValidIsbn("080442957X"), true);
+    assert.equal(isValidIsbn("9780140328722"), false);
+    assert.deepEqual(refOf("978-0-14-032872-1"), { type: "isbn", isbn: "9780140328721" });
+    assert.deepEqual(refOf("ISBN: 0-14-032872-6"), { type: "isbn", isbn: "0140328726" });
+    assert.deepEqual(refOf("isbn 080442957x"), { type: "isbn", isbn: "080442957X" });
+    assert.equal(parseBookQuery("9780140328722"), null, "bad check digit stays free text");
+    assert.equal(parseBookQuery("1984"), null);
+    assert.equal(parseBookQuery("Fantastic Mr Fox"), null);
+  });
+
+  it("recognises Open Library work, edition and ISBN links and bare ids", () => {
+    assert.deepEqual(refOf("OL45804W"), { type: "ol-work", id: "OL45804W" });
+    assert.deepEqual(refOf("ol7353617m"), { type: "ol-edition", id: "OL7353617M" });
+    assert.deepEqual(refOf("https://openlibrary.org/works/OL45804W/Fantastic_Mr_Fox"), {
+      type: "ol-work",
+      id: "OL45804W",
+    });
+    assert.deepEqual(refOf("openlibrary.org/books/OL7353617M/Fantastic_Mr._Fox"), {
+      type: "ol-edition",
+      id: "OL7353617M",
+    });
+    assert.deepEqual(refOf("https://openlibrary.org/isbn/9780140328721"), {
+      type: "isbn",
+      isbn: "9780140328721",
+    });
+    assert.deepEqual(refOf("https://openlibrary.org/authors/OL34184A/Roald_Dahl"), { type: "ol-author", id: "OL34184A" });
+  });
+
+  it("recognises Audible ASINs and product links on any marketplace", () => {
+    assert.deepEqual(refOf("B08G9PRS1K"), { type: "asin", asin: "B08G9PRS1K" });
+    assert.deepEqual(refOf("b08g9prs1k"), { type: "asin", asin: "B08G9PRS1K" });
+    const us = parseBookQuery("https://www.audible.com/pd/Project-Hail-Mary-Audiobook/B08G9PRS1K?source_code=X");
+    assert.deepEqual(us?.ref, { type: "asin", asin: "B08G9PRS1K" });
+    assert.equal(us?.fallbackText, "Project Hail Mary");
+    assert.equal(us?.isLink, true);
+    assert.deepEqual(refOf("https://www.audible.co.uk/pd/B08G9PRS1K"), { type: "asin", asin: "B08G9PRS1K" });
+    assert.deepEqual(refOf("https://www.audible.de/pd/Der-Astronaut-Hoerbuch/B08XQ3Y6W1"), {
+      type: "asin",
+      asin: "B08XQ3Y6W1",
+    });
+  });
+
+  it("recognises Hardcover, LibriVox, Standard Ebooks and Gutenberg links", () => {
+    const hc = parseBookQuery("https://hardcover.app/books/project-hail-mary/editions/30405283");
+    assert.deepEqual(hc?.ref, { type: "hardcover-slug", slug: "project-hail-mary" });
+    assert.equal(hc?.fallbackText, "project hail mary");
+    const lv = parseBookQuery("https://librivox.org/pride-and-prejudice-v-4-by-jane-austen/");
+    assert.deepEqual(lv?.ref, { type: "librivox-slug", slug: "pride-and-prejudice-v-4-by-jane-austen" });
+    assert.equal(lv?.fallbackText, "pride and prejudice");
+    assert.deepEqual(refOf("https://librivox.org/api/feed/audiobooks/?id=253&format=json"), {
+      type: "librivox-id",
+      id: "253",
+    });
+    assert.equal(parseBookQuery("https://librivox.org/search/"), null);
+    assert.deepEqual(refOf("https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice"), {
+      type: "standard-ebooks",
+      slug: "jane-austen/pride-and-prejudice",
+    });
+    assert.deepEqual(
+      refOf("https://standardebooks.org/ebooks/leo-tolstoy/war-and-peace/louise-maude_aylmer-maude/text/single-page"),
+      { type: "standard-ebooks", slug: "leo-tolstoy/war-and-peace/louise-maude_aylmer-maude" },
+    );
+    assert.deepEqual(
+      refOf("https://standardebooks.org/ebooks/jane-austen/emma/downloads/jane-austen_emma.epub"),
+      { type: "standard-ebooks", slug: "jane-austen/emma" },
+    );
+    assert.deepEqual(refOf("https://www.gutenberg.org/ebooks/1342"), { type: "gutenberg", id: "1342" });
+    assert.deepEqual(refOf("gutenberg.org/cache/epub/1342/pg1342-images.html"), { type: "gutenberg", id: "1342" });
+    assert.equal(parseBookQuery("https://example.com/books/1"), null);
+  });
+
+  it("recognises the plugin's own ids and which kind they belong to", () => {
+    assert.deepEqual(refOf("ol-OL45804W"), { type: "item", id: "ol-OL45804W", kind: "books" });
+    assert.deepEqual(refOf("hc-12345"), { type: "item", id: "hc-12345", kind: "books" });
+    assert.deepEqual(refOf("hca-12345"), { type: "item", id: "hca-12345", kind: "audiobooks" });
+    assert.deepEqual(refOf("aud-B08G9PRS1K"), { type: "item", id: "aud-B08G9PRS1K", kind: "audiobooks" });
+    assert.deepEqual(refOf("lv-253"), { type: "item", id: "lv-253", kind: "audiobooks" });
+    assert.deepEqual(refOf("gutenberg-1342"), { type: "item", id: "gutenberg-1342", kind: "books" });
+    assert.deepEqual(refOf("se-jane-austen-pride-and-prejudice"), {
+      type: "item",
+      id: "se-jane-austen-pride-and-prejudice",
+      kind: "books",
+    });
+  });
+
+  const olDoc = {
+    key: "/works/OL45804W",
+    title: "Fantastic Mr Fox",
+    author_name: ["Roald Dahl"],
+    author_key: ["OL34184A"],
+    first_publish_year: 1970,
+    cover_i: 6498519,
+    subject: ["Foxes", "Juvenile fiction"],
+    language: ["eng"],
+  };
+
+  it("answers an ISBN search with the exact Open Library work and nothing else", () => {
+    const urls: string[] = [];
+    installMockHost({
+      settings: { enable_standard_ebooks: false },
+      httpHandler: (req) => {
+        urls.push(req.url);
+        if (req.url.includes("openlibrary.org/search.json") && req.url.includes("isbn%3A9780140328721")) {
+          return { status: 200, body: JSON.stringify({ docs: [olDoc] }) };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const resp = handle({
+      method: "POST",
+      path: "/ether/v1/kinds/books/search",
+      body: JSON.stringify({ query: "978-0-14-032872-1" }),
+    });
+    assert.equal(resp.status, 200);
+    const items = (resp.body as { items: KindItem[] }).items;
+    assert.equal(items.length, 1);
+    assert.equal(items[0].id, "ol-OL45804W");
+    assert.equal(items[0].fields.isbn, "9780140328721");
+    assert.equal(urls.length, 1, "no free-text fan-out after an exact hit");
+
+    // The stored snapshot now answers items/{id}.
+    const detail = handle({ method: "GET", path: "/ether/v1/kinds/books/items/ol-OL45804W" });
+    assert.equal(detail.status, 200);
+    assert.equal(urls.length, 1);
+  });
+
+  it("answers an Open Library edition link in Books, and nothing in Audiobooks", () => {
+    const urls: string[] = [];
+    installMockHost({
+      settings: { enable_standard_ebooks: false },
+      httpHandler: (req) => {
+        urls.push(req.url);
+        if (req.url.includes("edition_key%3AOL7353617M")) {
+          return { status: 200, body: JSON.stringify({ docs: [olDoc] }) };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const link = "https://openlibrary.org/books/OL7353617M/Fantastic_Mr._Fox";
+    const books = handle({ method: "POST", path: "/ether/v1/kinds/books/search", body: JSON.stringify({ query: link }) });
+    assert.deepEqual((books.body as { items: KindItem[] }).items.map((i) => i.id), ["ol-OL45804W"]);
+    const before = urls.length;
+    const audio = handle({ method: "POST", path: "/ether/v1/kinds/audiobooks/search", body: JSON.stringify({ query: link }) });
+    assert.deepEqual((audio.body as { items: KindItem[] }).items, []);
+    assert.equal(urls.length, before, "an Open Library link is not searched in Audiobooks");
+  });
+
+  it("answers an Audible link with that ASIN, and searches its title words when the ASIN is unknown", () => {
+    const urls: string[] = [];
+    installMockHost({
+      httpHandler: (req) => {
+        urls.push(req.url);
+        if (req.url.includes("api.audible.com/1.0/catalog/products/B08G9PRS1K")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              product: {
+                asin: "B08G9PRS1K",
+                title: "Project Hail Mary",
+                authors: [{ name: "Andy Weir" }],
+                narrators: [{ name: "Ray Porter" }],
+                runtime_length_min: 970,
+                language: "english",
+                content_delivery_type: "SinglePartBook",
+                format_type: "unabridged",
+                release_date: "2021-05-04",
+                product_images: { "500": "https://m.media-amazon.com/images/I/x.jpg" },
+              },
+            }),
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const hit = handle({
+      method: "POST",
+      path: "/ether/v1/kinds/audiobooks/search",
+      body: JSON.stringify({ query: "https://www.audible.com/pd/Project-Hail-Mary-Audiobook/B08G9PRS1K" }),
+    });
+    const items = (hit.body as { items: KindItem[] }).items;
+    assert.equal(items.length, 1);
+    assert.equal(items[0].id, "aud-B08G9PRS1K");
+
+    urls.length = 0;
+    handle({
+      method: "POST",
+      path: "/ether/v1/kinds/audiobooks/search",
+      body: JSON.stringify({ query: "https://www.audible.com/pd/Some-Other-Book-Audiobook/B0AAAAAAA1" }),
+    });
+    assert.ok(urls.some((u) => u.includes("products/B0AAAAAAA1")));
+    assert.ok(
+      urls.some((u) => u.includes("keywords=Some%20Other%20Book")),
+      "falls back to a text search on the link's title words",
+    );
+    assert.ok(!urls.some((u) => u.includes("audible.com%2Fpd")), "never searches the raw link");
+  });
+
+  it("falls back to free-text search when a bare ISBN is not found", () => {
+    const urls: string[] = [];
+    installMockHost({
+      settings: { enable_standard_ebooks: false },
+      httpHandler: (req) => {
+        urls.push(req.url);
+        return { status: 200, body: JSON.stringify({ docs: [] }) };
+      },
+    });
+    handle({ method: "POST", path: "/ether/v1/kinds/books/search", body: JSON.stringify({ query: "9780140328721" }) });
+    assert.ok(urls.some((u) => u.includes("q=isbn%3A9780140328721")));
+    assert.ok(urls.some((u) => u.includes("q=9780140328721")), "then the normal text search");
+  });
+
+  it("opens never-synced Hardcover and Gutenberg ids live from their providers", () => {
+    const bodies: string[] = [];
+    installMockHost({
+      secrets: { hardcover_token: "test" },
+      settings: { enable_gutenberg: true },
+      httpHandler: (req) => {
+        if (req.url.includes("api.hardcover.app")) {
+          bodies.push(req.body || "");
+          return {
+            status: 200,
+            body: JSON.stringify({
+              data: {
+                books: [
+                  {
+                    id: 4242,
+                    title: "Project Hail Mary",
+                    audio_seconds: 58000,
+                    contributions: [{ author: { name: "Andy Weir" } }],
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (req.url.includes("gutendex.com/books/?ids=1342")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              results: [
+                {
+                  id: 1342,
+                  title: "Pride and Prejudice",
+                  authors: [{ name: "Austen, Jane" }],
+                  languages: ["en"],
+                  formats: { "application/epub+zip": "https://www.gutenberg.org/ebooks/1342.epub3.images" },
+                },
+              ],
+            }),
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const hc = handle({ method: "GET", path: "/ether/v1/kinds/books/items/hc-4242" });
+    assert.equal(hc.status, 200);
+    assert.equal((hc.body as KindItem).id, "hc-4242");
+    assert.ok(bodies[0].includes("id: { _eq: 4242 }"));
+    const hca = handle({ method: "GET", path: "/ether/v1/kinds/audiobooks/items/hca-4242" });
+    assert.equal((hca.body as KindItem).id, "hca-4242");
+    const wrongKind = handle({ method: "GET", path: "/ether/v1/kinds/audiobooks/items/hc-4242" });
+    assert.equal(wrongKind.status, 404);
+    const gut = handle({ method: "GET", path: "/ether/v1/kinds/books/items/gutenberg-1342" });
+    assert.equal(gut.status, 200);
+    const gutItem = gut.body as KindItem;
+    assert.equal(gutItem.title, "Pride and Prejudice");
+    assert.deepEqual(gutItem.fields.authors, [{ name: "Jane Austen", role: "Author" }]);
+  });
+
+  it("opens a never-synced Open Library work id live", () => {
+    installMockHost({
+      httpHandler: (req) =>
+        req.url.includes("key%3A%22%2Fworks%2FOL45804W%22")
+          ? { status: 200, body: JSON.stringify({ docs: [olDoc] }) }
+          : { status: 404, body: "" },
+    });
+    const resp = handle({ method: "GET", path: "/ether/v1/kinds/books/items/ol-OL45804W" });
+    assert.equal(resp.status, 200);
+    assert.equal((resp.body as KindItem).title, "Fantastic Mr Fox");
+  });
+
+  it("builds a Standard Ebooks entry from the book page with the feed's id", () => {
+    const html = `<html><head>
+      <meta content="https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice/downloads/cover.jpg" property="og:image"/>
+      <meta property="schema:abstract" content="A Regency-era novel of manners."/>
+      <meta property="schema:inLanguage" content="en-GB"/></head><body>
+      <h1 property="schema:name">Pride and Prejudice</h1>
+      <a property="schema:author" typeof="schema:Person" href="/ebooks/jane-austen">
+        <span property="schema:name">Jane Austen</span></a>
+      <a href="/subjects/fiction">Fiction</a>
+      <div property="schema:description"><p>The tale of five unmarried sisters.</p></div>
+      <a href="/ebooks/jane-austen/pride-and-prejudice/downloads/jane-austen_pride-and-prejudice.kepub.epub">k</a>
+      <a href="/ebooks/jane-austen/pride-and-prejudice/downloads/jane-austen_pride-and-prejudice.epub">e</a>
+      </body></html>`;
+    const entry = parseStandardEbookPage(html, "jane-austen/pride-and-prejudice");
+    assert.ok(entry);
+    assert.equal(entry.sourceId, stableExternalId("se", "jane-austen/pride-and-prejudice"));
+    assert.equal(entry.title, "Pride and Prejudice");
+    assert.deepEqual(entry.authors, [{ name: "Jane Austen", role: "Author" }]);
+    assert.equal(entry.summary, "The tale of five unmarried sisters.");
+    assert.equal(
+      entry.directSources?.[0].url,
+      "https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice/downloads/jane-austen_pride-and-prejudice.epub",
+    );
+    assert.equal(entry.coverUrl, "https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice/downloads/cover.jpg");
+  });
+});
+
+describe("author, narrator, series and catalogue-id lookups", () => {
+  const refOf = (q: string) => parseBookQuery(q)?.ref;
+  const search = (kind: string, query: string) =>
+    (handle({ method: "POST", path: `/ether/v1/kinds/${kind}/search`, body: JSON.stringify({ query }) }).body as {
+      items: KindItem[];
+    }).items;
+
+  const audibleProduct = (asin: string, title: string, extra: Record<string, unknown> = {}) => ({
+    asin,
+    title,
+    authors: [{ name: "Brandon Sanderson" }],
+    narrators: [{ name: "Michael Kramer" }],
+    runtime_length_min: 2700,
+    language: "english",
+    content_delivery_type: "SinglePartBook",
+    format_type: "unabridged",
+    release_date: "2010-08-31",
+    product_images: { "500": `https://m.media-amazon.com/images/I/${asin}.jpg` },
+    ...extra,
+  });
+
+  it("recognises author, subject and publisher links on Open Library and bare OL…A ids", () => {
+    assert.deepEqual(refOf("OL23919A"), { type: "ol-author", id: "OL23919A" });
+    assert.deepEqual(refOf("olid: ol23919a"), { type: "ol-author", id: "OL23919A" });
+    assert.deepEqual(refOf("https://openlibrary.org/subjects/science_fiction"), {
+      type: "ol-subject",
+      name: "science fiction",
+    });
+    assert.deepEqual(refOf("https://openlibrary.org/publishers/Tor_Books"), { type: "ol-publisher", name: "Tor Books" });
+  });
+
+  it("recognises Audible author, series and search links", () => {
+    const author = parseBookQuery("https://www.audible.com/author/Brandon-Sanderson/B001IGFHW6?ref=x");
+    assert.deepEqual(author?.ref, { type: "person", role: "author", name: "Brandon Sanderson" });
+    assert.equal(author?.fallbackText, "Brandon Sanderson");
+    assert.deepEqual(refOf("https://www.audible.co.uk/series/The-Stormlight-Archive-Audiobooks/B006K1RP8I"), {
+      type: "audible-series",
+      asin: "B006K1RP8I",
+      name: "The Stormlight Archive",
+    });
+    assert.deepEqual(refOf("https://www.audible.com/search?searchNarrator=Michael+Kramer"), {
+      type: "person",
+      role: "narrator",
+      name: "Michael Kramer",
+    });
+    assert.deepEqual(refOf("https://www.audible.com/search?searchAuthor=Andy%20Weir"), {
+      type: "person",
+      role: "author",
+      name: "Andy Weir",
+    });
+    const words = parseBookQuery("https://www.audible.com/search?keywords=hail+mary");
+    assert.deepEqual(words?.ref, { type: "text" });
+    assert.equal(words?.fallbackText, "hail mary");
+  });
+
+  it("recognises Hardcover, LibriVox, Standard Ebooks and Gutenberg author and series links", () => {
+    assert.deepEqual(refOf("https://hardcover.app/authors/brandon-sanderson"), {
+      type: "hardcover-author",
+      slug: "brandon-sanderson",
+    });
+    assert.deepEqual(refOf("https://hardcover.app/series/the-stormlight-archive"), {
+      type: "hardcover-series",
+      slug: "the-stormlight-archive",
+    });
+    assert.deepEqual(refOf("https://librivox.org/author/9"), { type: "librivox-author", id: "9" });
+    assert.deepEqual(refOf("https://standardebooks.org/ebooks/mark-twain"), { type: "se-author", slug: "mark-twain" });
+    assert.deepEqual(refOf("https://www.gutenberg.org/ebooks/author/53"), { type: "gutenberg-author", id: "53" });
+    // A book page is still one book.
+    assert.deepEqual(refOf("https://standardebooks.org/ebooks/mark-twain/the-innocents-abroad"), {
+      type: "standard-ebooks",
+      slug: "mark-twain/the-innocents-abroad",
+    });
+  });
+
+  it("recognises Goodreads, WorldCat, LCCN and Amazon links and id prefixes", () => {
+    const gr = parseBookQuery("https://www.goodreads.com/book/show/3.Harry_Potter_and_the_Sorcerer_s_Stone");
+    assert.deepEqual(gr?.ref, { type: "ol-key", field: "id_goodreads", value: "3" });
+    assert.equal(gr?.fallbackText, "Harry Potter and the Sorcerer s Stone");
+    assert.deepEqual(refOf("https://www.goodreads.com/author/show/1077326.J_K_Rowling"), {
+      type: "person",
+      role: "author",
+      name: "J K Rowling",
+    });
+    assert.deepEqual(refOf("https://www.goodreads.com/series/45175-harry-potter"), { type: "series", name: "harry potter" });
+    assert.deepEqual(refOf("https://www.worldcat.org/oclc/41272049"), { type: "ol-key", field: "oclc", value: "41272049" });
+    assert.deepEqual(refOf("https://search.worldcat.org/title/41272049"), {
+      type: "ol-key",
+      field: "oclc",
+      value: "41272049",
+    });
+    assert.deepEqual(refOf("https://lccn.loc.gov/2001016431"), { type: "ol-key", field: "lccn", value: "2001016431" });
+    assert.deepEqual(refOf("https://www.amazon.com/dp/0140328726"), { type: "isbn", isbn: "0140328726" });
+    assert.equal(parseBookQuery("https://www.amazon.com/dp/B08G9PRS1K"), null, "Kindle ASINs are not Audible's");
+    assert.deepEqual(refOf("oclc: ocm41272049"), { type: "ol-key", field: "oclc", value: "41272049" });
+    assert.deepEqual(refOf("LCCN: 2001-16431"), { type: "ol-key", field: "lccn", value: "2001016431" });
+    assert.deepEqual(refOf("goodreads:3"), { type: "ol-key", field: "id_goodreads", value: "3" });
+    assert.equal(normalizeLccn("n 78-890351"), "n78890351");
+    assert.equal(normalizeLccn("hello"), null);
+  });
+
+  it("recognises author, narrator and series prefixes", () => {
+    assert.deepEqual(refOf("author: Ursula K. Le Guin"), { type: "person", role: "author", name: "Ursula K. Le Guin" });
+    assert.deepEqual(refOf("narrated by: Ray Porter"), { type: "person", role: "narrator", name: "Ray Porter" });
+    assert.deepEqual(refOf("series: The Expanse"), { type: "series", name: "The Expanse" });
+    assert.equal(parseBookQuery("Author of the Night"), null, "plain words stay free text");
+  });
+
+  it("answers an Open Library author link with that author's works, most-edited first", () => {
+    const urls: string[] = [];
+    installMockHost({
+      settings: { enable_standard_ebooks: false },
+      httpHandler: (req) => {
+        urls.push(req.url);
+        if (req.url.includes("q=author_key%3AOL23919A")) {
+          assert.ok(req.url.includes("sort=editions"));
+          return {
+            status: 200,
+            body: JSON.stringify({
+              docs: [
+                { key: "/works/OL82563W", title: "Harry Potter and the Philosopher's Stone", author_name: ["J. K. Rowling"], author_key: ["OL23919A"], cover_i: 1, language: ["eng"] },
+                { key: "/works/OL82537W", title: "Harry Potter and the Chamber of Secrets", author_name: ["J. K. Rowling"], author_key: ["OL23919A"], cover_i: 2, language: ["eng"] },
+              ],
+            }),
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const items = search("books", "https://openlibrary.org/authors/OL23919A/J._K._Rowling");
+    assert.deepEqual(items.map((i) => i.id), ["ol-OL82563W", "ol-OL82537W"]);
+    assert.equal(urls.length, 1, "one request, no free-text fan-out");
+  });
+
+  it("answers an Open Library author id in Audiobooks through the author's name on Audible", () => {
+    const urls: string[] = [];
+    installMockHost({
+      httpHandler: (req) => {
+        urls.push(req.url);
+        if (req.url.endsWith("/authors/OL1394865A.json")) {
+          return { status: 200, body: JSON.stringify({ name: "Brandon Sanderson" }) };
+        }
+        if (req.url.includes("api.audible.com") && req.url.includes("author=Brandon%20Sanderson")) {
+          return { status: 200, body: JSON.stringify({ products: [audibleProduct("B003ZWFO7E", "The Way of Kings")] }) };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const items = search("audiobooks", "OL1394865A");
+    assert.deepEqual(items.map((i) => i.id), ["aud-B003ZWFO7E"]);
+  });
+
+  it("answers an Audible series link with its books in series order", () => {
+    installMockHost({
+      httpHandler: (req) => {
+        if (req.url.includes("catalog/products/B006K1RP8I?")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              product: {
+                asin: "B006K1RP8I",
+                title: "The Stormlight Archive",
+                content_delivery_type: "BookSeries",
+                relationships: [
+                  { asin: "B00HWF0MHW", relationship_to_product: "child", relationship_type: "series", sequence: "2", sort: "2" },
+                  { asin: "B003ZWFO7E", relationship_to_product: "child", relationship_type: "series", sequence: "1", sort: "1" },
+                ],
+              },
+            }),
+          };
+        }
+        if (req.url.includes("asins=B003ZWFO7E%2CB00HWF0MHW")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              products: [
+                audibleProduct("B00HWF0MHW", "Words of Radiance"),
+                audibleProduct("B003ZWFO7E", "The Way of Kings"),
+              ],
+            }),
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const link = "https://www.audible.com/series/The-Stormlight-Archive-Audiobooks/B006K1RP8I";
+    const items = search("audiobooks", link);
+    assert.deepEqual(items.map((i) => i.title), ["The Way of Kings", "Words of Radiance"]);
+    assert.equal(items[0].fields.series, "The Stormlight Archive");
+    assert.equal(items[1].index, 2);
+    // The /pd/ link Audible gives a series names the same list.
+    const pd = search("audiobooks", "https://www.audible.com/pd/The-Stormlight-Archive-Audiobook/B006K1RP8I");
+    assert.deepEqual(pd.map((i) => i.title), ["The Way of Kings", "Words of Radiance"]);
+    assert.deepEqual(search("books", link), [], "an Audible series is not searched in Books");
+  });
+
+  it("answers a narrator search in Audiobooks only", () => {
+    const urls: string[] = [];
+    installMockHost({
+      httpHandler: (req) => {
+        urls.push(req.url);
+        if (req.url.includes("narrator=Michael%20Kramer")) {
+          return { status: 200, body: JSON.stringify({ products: [audibleProduct("B003ZWFO7E", "The Way of Kings")] }) };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    assert.deepEqual(search("audiobooks", "narrator: Michael Kramer").map((i) => i.id), ["aud-B003ZWFO7E"]);
+    const before = urls.length;
+    assert.deepEqual(search("books", "narrator: Michael Kramer"), []);
+    assert.equal(urls.length, before);
+  });
+
+  it("answers a LibriVox author link with that author's recordings only", () => {
+    const book = (id: string, title: string, authorId: string) => ({
+      id,
+      title,
+      language: "English",
+      totaltimesecs: 36000,
+      url_librivox: `https://librivox.org/${title.toLowerCase().replace(/\s+/g, "-")}/`,
+      url_iarchive: `https://archive.org/details/lv${id}`,
+      authors: [{ id: authorId, first_name: "Mark", last_name: "Twain" }],
+      sections: [{ id: "1", title: "Chapter 1", listen_url: `https://archive.org/download/lv${id}/ch01.mp3`, playtime: "600" }],
+    });
+    const urls: string[] = [];
+    installMockHost({
+      httpHandler: (req) => {
+        urls.push(req.url);
+        if (req.url.includes("api/feed/authors?id=9")) {
+          return { status: 200, body: JSON.stringify({ authors: [{ id: "9", first_name: "Mark", last_name: "Twain" }] }) };
+        }
+        if (req.url.includes("api/feed/audiobooks/") && req.url.includes("author=%5ETwain")) {
+          assert.ok(req.url.includes("sort_order=desc"));
+          return {
+            status: 200,
+            body: JSON.stringify({ books: [book("59", "Huckleberry Finn", "9"), book("77", "Other Twain", "1234")] }),
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const items = search("audiobooks", "https://librivox.org/author/9");
+    assert.deepEqual(items.map((i) => i.id), ["lv-59"]);
+  });
+
+  it("lists a Standard Ebooks author page and a Gutenberg author page", () => {
+    const seHtml = `<ol>
+      <li typeof="schema:Book" about="/ebooks/mark-twain/the-innocents-abroad">
+        <div><a href="/ebooks/mark-twain/the-innocents-abroad"><picture>
+        <img src="/images/covers/mark-twain_the-innocents-abroad/abc/cover@2x.jpg" alt="" property="schema:image"/></picture></a></div>
+        <p><a href="/ebooks/mark-twain/the-innocents-abroad" property="schema:url"><span property="schema:name">The Innocents Abroad</span></a></p>
+        <p class="author" typeof="schema:Person" property="schema:author" resource="/ebooks/mark-twain"><a href="https://standardebooks.org/ebooks/mark-twain" property="schema:url"><span property="schema:name">Mark Twain</span></a></p>
+      </li>
+      <li typeof="schema:Book" about="/ebooks/mark-twain/puddnhead-wilson">
+        <p><a href="/ebooks/mark-twain/puddnhead-wilson" property="schema:url"><span property="schema:name">Pudd&#8217;nhead Wilson</span></a></p>
+      </li></ol>`;
+    const se = parseStandardEbooksAuthorPage(seHtml, "mark-twain");
+    assert.deepEqual(se.map((e) => e.sourceId), [
+      stableExternalId("se", "mark-twain/the-innocents-abroad"),
+      stableExternalId("se", "mark-twain/puddnhead-wilson"),
+    ]);
+    assert.equal(se[0].authors[0].name, "Mark Twain");
+    assert.equal(se[0].coverUrl, "https://standardebooks.org/images/covers/mark-twain_the-innocents-abroad/abc/cover@2x.jpg");
+    assert.equal(
+      se[0].directSources?.[0].url,
+      "https://standardebooks.org/ebooks/mark-twain/the-innocents-abroad/downloads/mark-twain_the-innocents-abroad.epub",
+    );
+    assert.equal(se[1].title, "Pudd\u2019nhead Wilson");
+
+    const gutHtml = `<li class="booklink"><a class="link" href="/ebooks/76">x</a></li>
+      <li class="booklink"><a class="link" href="/ebooks/74">y</a></li>`;
+    assert.deepEqual(parseGutenbergAuthorPage(gutHtml), ["76", "74"]);
+
+    installMockHost({
+      settings: { enable_gutenberg: true },
+      httpHandler: (req) => {
+        if (req.url === "https://www.gutenberg.org/ebooks/author/53") return { status: 200, body: gutHtml };
+        if (req.url.includes("gutendex.com/books/?ids=76,74")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              results: [
+                { id: 74, title: "The Adventures of Tom Sawyer", authors: [{ name: "Twain, Mark" }], languages: ["en"], formats: {} },
+                { id: 76, title: "Adventures of Huckleberry Finn", authors: [{ name: "Twain, Mark" }], languages: ["en"], formats: {} },
+              ],
+            }),
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    assert.deepEqual(
+      search("books", "https://www.gutenberg.org/ebooks/author/53").map((i) => i.id),
+      ["gutenberg-76", "gutenberg-74"],
+      "keeps Gutenberg's most-downloaded order",
+    );
+  });
+
+  it("answers an OCLC number or Goodreads link with the Open Library work", () => {
+    installMockHost({
+      settings: { enable_standard_ebooks: false },
+      httpHandler: (req) =>
+        req.url.includes("q=oclc%3A41272049") || req.url.includes("q=id_goodreads%3A3")
+          ? {
+              status: 200,
+              body: JSON.stringify({
+                docs: [{ key: "/works/OL82563W", title: "Harry Potter and the Philosopher's Stone", author_name: ["J. K. Rowling"], cover_i: 1, language: ["eng"] }],
+              }),
+            }
+          : { status: 404, body: "" },
+    });
+    assert.deepEqual(search("books", "https://www.worldcat.org/oclc/41272049").map((i) => i.id), ["ol-OL82563W"]);
+    assert.deepEqual(search("books", "https://www.goodreads.com/book/show/3.Harry_Potter").map((i) => i.id), ["ol-OL82563W"]);
+  });
+
+  it("answers a Hardcover series link with its books in order when a token is set", () => {
+    const bodies: string[] = [];
+    installMockHost({
+      secrets: { hardcover_token: "test" },
+      httpHandler: (req) => {
+        if (req.url.includes("api.hardcover.app")) {
+          bodies.push(req.body || "");
+          return {
+            status: 200,
+            body: JSON.stringify({
+              data: {
+                series: [
+                  {
+                    name: "The Expanse",
+                    book_series: [
+                      { position: 1, book: { id: 1, title: "Leviathan Wakes", contributions: [{ author: { name: "James S. A. Corey" } }] } },
+                      { position: 2, book: { id: 2, title: "Caliban's War", contributions: [{ author: { name: "James S. A. Corey" } }] } },
+                    ],
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const items = search("books", "https://hardcover.app/series/the-expanse");
+    assert.deepEqual(items.map((i) => i.id), ["hc-1", "hc-2"]);
+    assert.equal(items[1].fields.series, "The Expanse");
+    const sent = JSON.parse(bodies[0]) as { variables: Record<string, unknown> };
+    assert.equal(sent.variables.slug, "the-expanse", "the slug travels as a variable");
+  });
+});
+
 describe("Comics & Manga on the status page", () => {
   const body = (resp: { body?: unknown }) =>
     (typeof resp.body === "string" ? JSON.parse(resp.body) : resp.body) as any;
@@ -2653,5 +3322,60 @@ describe("Comics & Manga on the status page", () => {
     const lines = (view.data.sources as Array<{ id: string; summaryLine: string }>).map((s) => s.summaryLine);
     assert.ok(lines.includes("AniList (Comics & Manga) - Enabled: 2 manga series synced"), lines.join("\n"));
     assert.ok(lines.some((l) => l.startsWith("Metron (Comics & Manga) - Optional")));
+  });
+});
+
+describe("Comics & Manga live search", () => {
+  const media = (id: number, romaji: string, volumes: number | null) => ({
+    id,
+    title: { romaji },
+    volumes,
+    status: volumes ? "FINISHED" : "RELEASING",
+  });
+  const search = (query: string) =>
+    (handle({ method: "POST", path: "/ether/v1/kinds/comics/search", body: JSON.stringify({ query }) }).body as {
+      items: KindItem[];
+    }).items;
+
+  it("recognises AniList and MyAnimeList ids and links", () => {
+    assert.deepEqual(parseComicsQuery("https://anilist.co/manga/30002/Berserk/"), { field: "id", id: 30002, text: "" });
+    assert.deepEqual(parseComicsQuery("anilist:30002"), { field: "id", id: 30002, text: "" });
+    assert.deepEqual(parseComicsQuery("al30002-v3"), { field: "id", id: 30002, text: "" });
+    assert.deepEqual(parseComicsQuery("https://myanimelist.net/manga/2/Berserk"), { field: "idMal", id: 2, text: "" });
+    assert.deepEqual(parseComicsQuery("mal:2"), { field: "idMal", id: 2, text: "" });
+    assert.deepEqual(parseComicsQuery("https://www.mangaupdates.com/series/njeqwry/berserk"), { text: "berserk" });
+    assert.deepEqual(parseComicsQuery("https://anilist.co/anime/1/x"), { text: "" });
+    assert.deepEqual(parseComicsQuery("20th Century Boys"), { text: "20th Century Boys" });
+  });
+
+  it("answers an id with that series and its volumes, and opens it afterwards", () => {
+    const sent: any[] = [];
+    installMockHost({
+      settings: { enable_manga: true, enable_mangaupdates: false },
+      httpHandler: (req) => {
+        const body = JSON.parse(req.body || "{}");
+        sent.push(body);
+        const hit = body.variables?.id === 30002;
+        return { status: 200, body: JSON.stringify({ data: { Page: { media: hit ? [media(30002, "Berserk", 3)] : [] } } }) };
+      },
+    });
+    assert.deepEqual(search("anilist:30002").map((i) => i.id), ["al30002", "al30002-v1", "al30002-v2", "al30002-v3"]);
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].query.includes("isAdult:false"));
+    const detail = handle({ method: "GET", path: "/ether/v1/kinds/comics/items/al30002-v2" });
+    assert.equal(detail.status, 200);
+    assert.equal((detail.body as KindItem).parentId, "al30002");
+    assert.deepEqual(search("anilist:5"), []);
+  });
+
+  it("lists every series before the volumes, and nothing when manga is off", () => {
+    const httpHandler = () => ({
+      status: 200,
+      body: JSON.stringify({ data: { Page: { media: [media(1, "One", 2), media(2, "Two", null)] } } }),
+    });
+    installMockHost({ settings: { enable_manga: true, enable_mangaupdates: false }, httpHandler });
+    assert.deepEqual(search("some name").map((i) => i.id), ["al1", "al2", "al1-v1", "al1-v2", "al2-v1"]);
+    installMockHost({ settings: { enable_manga: false }, httpHandler });
+    assert.deepEqual(search("some name"), []);
   });
 });
