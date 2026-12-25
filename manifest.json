@@ -314,7 +314,7 @@
               "indexed": true,
               "enum": ["Hardcover", "Open Library", "Standard Ebooks", "Project Gutenberg"]
             },
-            { "key": "publisher", "type": "string", "label": "$t:field.publisher" },
+            { "key": "publisher", "type": "string", "label": "$t:field.publisher", "indexed": true, "fact": true },
             { "key": "isbn", "type": "string", "label": "$t:field.isbn", "indexed": true },
             { "key": "pages", "type": "int", "label": "$t:field.pages", "indexed": true },
             { "key": "language", "type": "string", "label": "$t:field.language", "indexed": true },
@@ -625,7 +625,7 @@
               "indexed": true,
               "enum": ["Hardcover", "Audible", "LibriVox", "Open Library"]
             },
-            { "key": "publisher", "type": "string", "label": "$t:field.publisher" },
+            { "key": "publisher", "type": "string", "label": "$t:field.publisher", "indexed": true, "fact": true },
             { "key": "asin", "type": "string", "label": "$t:field.asin", "indexed": true },
             { "key": "isbn", "type": "string", "label": "$t:field.isbn", "indexed": true },
             { "key": "language", "type": "string", "label": "$t:field.language", "indexed": true },
