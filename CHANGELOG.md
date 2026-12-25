@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.6
+
+- The publisher is shown on a book's page and can be opened as a list.
+
 ## 1.2.5
 
 - Search finds one exact book or audiobook from an ISBN, a catalogue id or a page link, and an author, narrator or series by name, id or link.
